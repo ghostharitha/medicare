@@ -1,0 +1,676 @@
+# Phase 1 – Advanced Role-Based User Management
+
+> Enterprise Architecture for **Smart Clinic Center Management System**  
+> Tech: Spring Boot (Java) · MySQL · JWT · BCrypt · React
+
+---
+
+## 1. Database Schema (Normalized – 3NF)
+
+```sql
+-- ROLES table
+CREATE TABLE roles (
+    id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+    name       ENUM('ADMIN','DOCTOR','RECEPTIONIST','PHARMACIST','PATIENT') NOT NULL UNIQUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- USERS table (core identity, all staff + patients)
+CREATE TABLE users (
+    id                  BIGINT AUTO_INCREMENT PRIMARY KEY,
+    uuid                VARCHAR(36)  NOT NULL UNIQUE,          -- public-safe identifier
+    first_name          VARCHAR(100) NOT NULL,
+    last_name           VARCHAR(100) NOT NULL,
+    email               VARCHAR(150) NOT NULL UNIQUE,
+    password_hash       VARCHAR(255) NOT NULL,
+    phone               VARCHAR(20),
+    profile_image_url   VARCHAR(500),
+    role_id             BIGINT NOT NULL,
+    is_active           BOOLEAN      DEFAULT FALSE,            -- email verification gate
+    is_deleted          BOOLEAN      DEFAULT FALSE,            -- soft delete
+    email_verified      BOOLEAN      DEFAULT FALSE,
+    verification_token  VARCHAR(255),
+    token_expiry        TIMESTAMP,
+    reset_token         VARCHAR(255),
+    reset_token_expiry  TIMESTAMP,
+    created_by          BIGINT,                                -- FK to users (admin who created)
+    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (role_id) REFERENCES roles(id),
+    FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+-- DOCTOR_PROFILES (extension of users for role=DOCTOR)
+CREATE TABLE doctor_profiles (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id         BIGINT NOT NULL UNIQUE,
+    specialization  VARCHAR(150) NOT NULL,
+    license_number  VARCHAR(100) NOT NULL UNIQUE,
+    qualification   VARCHAR(200),
+    experience_yrs  INT DEFAULT 0,
+    consultation_fee DECIMAL(10,2),
+    bio             TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+-- PATIENT_PROFILES (extension of users for role=PATIENT)
+CREATE TABLE patient_profiles (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id         BIGINT NOT NULL UNIQUE,
+    dob             DATE,
+    gender          ENUM('MALE','FEMALE','OTHER'),
+    blood_group     VARCHAR(5),
+    address         TEXT,
+    emergency_contact VARCHAR(20),
+    medical_history TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+-- AUDIT_LOGS (immutable log of all sensitive operations)
+CREATE TABLE audit_logs (
+    id          BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id     BIGINT,
+    action      VARCHAR(100) NOT NULL,  -- LOGIN, LOGOUT, UPDATE_PROFILE, DELETE_ACCOUNT...
+    entity_type VARCHAR(50),            -- USER, APPOINTMENT, etc.
+    entity_id   BIGINT,
+    old_value   JSON,
+    new_value   JSON,
+    ip_address  VARCHAR(45),
+    user_agent  VARCHAR(500),
+    timestamp   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+```
+
+---
+
+## 2. ER Diagram Explanation
+
+```
+┌──────────┐     M:1    ┌───────┐
+│  users   │───────────▶│ roles │
+└────┬─────┘            └───────┘
+     │ 1:1
+     ├──────────▶ doctor_profiles
+     │ 1:1
+     ├──────────▶ patient_profiles
+     │ 1:N
+     └──────────▶ audit_logs
+```
+
+**Design Decisions:**
+- `users` is the **single source of truth** for all identities. Role-specific data lives in extension tables.
+- `uuid` field is used in all public-facing API responses to avoid exposing sequential DB IDs.
+- `is_deleted` enables **soft delete** — records are never physically removed.
+- `audit_logs` stores `old_value`/`new_value` as JSON for full change-tracking without extra columns.
+
+---
+
+## 3. Backend Folder Structure (Clean Architecture)
+
+```
+src/main/java/com/medcenter/
+├── config/
+│   ├── SecurityConfig.java
+│   ├── JwtConfig.java
+│   └── CorsConfig.java
+├── controller/
+│   ├── AuthController.java
+│   └── UserController.java
+├── dto/
+│   ├── request/
+│   │   ├── LoginRequest.java
+│   │   ├── RegisterRequest.java
+│   │   ├── ForgotPasswordRequest.java
+│   │   └── ResetPasswordRequest.java
+│   └── response/
+│       ├── AuthResponse.java
+│       ├── UserResponse.java
+│       └── ApiResponse.java
+├── entity/
+│   ├── User.java
+│   ├── Role.java
+│   ├── DoctorProfile.java
+│   ├── PatientProfile.java
+│   └── AuditLog.java
+├── exception/
+│   ├── GlobalExceptionHandler.java
+│   ├── ResourceNotFoundException.java
+│   ├── EmailAlreadyExistsException.java
+│   └── InvalidTokenException.java
+├── infrastructure/
+│   └── JwtService.java
+├── repository/
+│   ├── UserRepository.java
+│   ├── RoleRepository.java
+│   └── AuditLogRepository.java
+├── service/
+│   ├── AuthService.java
+│   ├── UserService.java
+│   ├── EmailService.java
+│   └── AuditService.java
+└── util/
+    ├── SecurityUtils.java
+    └── TokenGenerator.java
+```
+
+---
+
+## 4. Core Entity Classes
+
+### `User.java`
+```java
+@Entity
+@Table(name = "users")
+@SQLDelete(sql = "UPDATE users SET is_deleted = true WHERE id = ?")
+@Where(clause = "is_deleted = false")
+@Data
+@NoArgsConstructor
+public class User {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(unique = true, nullable = false, updatable = false)
+    private String uuid = UUID.randomUUID().toString();
+
+    @Column(name = "first_name", nullable = false)
+    private String firstName;
+
+    @Column(name = "last_name", nullable = false)
+    private String lastName;
+
+    @Column(unique = true, nullable = false)
+    private String email;
+
+    @Column(name = "password_hash", nullable = false)
+    private String passwordHash;
+
+    private String phone;
+
+    @Column(name = "profile_image_url")
+    private String profileImageUrl;
+
+    @ManyToOne(fetch = FetchType.EAGER)
+    @JoinColumn(name = "role_id", nullable = false)
+    private Role role;
+
+    @Column(name = "is_active")
+    private boolean isActive = false;
+
+    @Column(name = "is_deleted")
+    private boolean isDeleted = false;
+
+    @Column(name = "email_verified")
+    private boolean emailVerified = false;
+
+    @Column(name = "verification_token")
+    private String verificationToken;
+
+    @Column(name = "token_expiry")
+    private LocalDateTime tokenExpiry;
+
+    @Column(name = "reset_token")
+    private String resetToken;
+
+    @Column(name = "reset_token_expiry")
+    private LocalDateTime resetTokenExpiry;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "created_by")
+    private User createdBy;
+
+    @CreationTimestamp
+    @Column(name = "created_at", updatable = false)
+    private LocalDateTime createdAt;
+
+    @UpdateTimestamp
+    @Column(name = "updated_at")
+    private LocalDateTime updatedAt;
+
+    // Spring Security GrantedAuthority helper
+    public String getRoleName() {
+        return "ROLE_" + role.getName().name();
+    }
+}
+```
+
+### `AuditLog.java`
+```java
+@Entity
+@Table(name = "audit_logs")
+@Data
+@NoArgsConstructor
+public class AuditLog {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id")
+    private User user;
+
+    @Column(nullable = false)
+    private String action; // LOGIN, PROFILE_UPDATE, etc.
+
+    private String entityType;
+    private Long entityId;
+
+    @Column(columnDefinition = "JSON")
+    private String oldValue;
+
+    @Column(columnDefinition = "JSON")
+    private String newValue;
+
+    private String ipAddress;
+    private String userAgent;
+
+    @CreationTimestamp
+    private LocalDateTime timestamp;
+}
+```
+
+---
+
+## 5. DTO Classes
+
+### `RegisterRequest.java`
+```java
+@Data
+public class RegisterRequest {
+
+    @NotBlank private String firstName;
+    @NotBlank private String lastName;
+
+    @Email @NotBlank
+    private String email;
+
+    @NotBlank @Size(min = 8)
+    @Pattern(regexp = "^(?=.*[A-Z])(?=.*[a-z])(?=.*\\d)(?=.*[@$!%*?&]).*$",
+             message = "Password must contain uppercase, lowercase, digit, and special character")
+    private String password;
+
+    @NotBlank private String phone;
+
+    // Only PATIENT can self-register. Staff registration is Admin-only.
+    // Role is always set to PATIENT by the service layer for public endpoint.
+}
+```
+
+### `AuthResponse.java`
+```java
+@Data @Builder
+public class AuthResponse {
+    private String accessToken;
+    private String tokenType = "Bearer";
+    private String uuid;
+    private String firstName;
+    private String lastName;
+    private String email;
+    private String role;
+    private long expiresIn; // seconds
+}
+```
+
+### `UserResponse.java` (safe outbound DTO – no password/token fields)
+```java
+@Data @Builder
+public class UserResponse {
+    private String uuid;
+    private String firstName;
+    private String lastName;
+    private String email;
+    private String phone;
+    private String profileImageUrl;
+    private String role;
+    private boolean isActive;
+    private LocalDateTime createdAt;
+}
+```
+
+---
+
+## 6. Repository Layer
+
+```java
+@Repository
+public interface UserRepository extends JpaRepository<User, Long> {
+
+    Optional<User> findByEmail(String email);
+    Optional<User> findByUuid(String uuid);
+    Optional<User> findByVerificationToken(String token);
+    Optional<User> findByResetToken(String token);
+    boolean existsByEmail(String email);
+    List<User> findAllByRole_Name(RoleName roleName);
+
+    // For admin: find active/inactive users
+    @Query("SELECT u FROM User u WHERE u.isActive = :status")
+    Page<User> findByActiveStatus(@Param("status") boolean status, Pageable pageable);
+}
+```
+
+---
+
+## 7. Service Layer
+
+### `AuthService.java` (key method signatures)
+```java
+@Service @Transactional @Slf4j
+public class AuthService {
+
+    // Patient self-registers with email verification email dispatched
+    public ApiResponse<Void> registerPatient(RegisterRequest request, HttpServletRequest httpRequest);
+
+    // Admin creates staff (DOCTOR, RECEPTIONIST, etc.) accounts directly
+    public ApiResponse<UserResponse> createStaffAccount(CreateStaffRequest request, String creatorUuid);
+
+    // Issues JWT on successful credential check; enforces email verification
+    public ApiResponse<AuthResponse> login(LoginRequest request, HttpServletRequest httpRequest);
+
+    // Activates user account via token from verification email
+    public ApiResponse<Void> verifyEmail(String token);
+
+    // Sends password reset link with short-lived token (15 minutes)
+    public ApiResponse<Void> forgotPassword(ForgotPasswordRequest request);
+
+    // Validates reset token and hashes new password
+    public ApiResponse<Void> resetPassword(ResetPasswordRequest request);
+
+    // Refresh token to avoid forced logout every hour
+    public ApiResponse<AuthResponse> refreshToken(String refreshToken);
+}
+```
+
+### `UserService.java` (key method signatures)
+```java
+@Service @Transactional @Slf4j
+public class UserService {
+
+    public ApiResponse<UserResponse> getProfile(String uuid);
+    public ApiResponse<UserResponse> updateProfile(String uuid, UpdateProfileRequest request);
+    public ApiResponse<String> uploadProfileImage(String uuid, MultipartFile file);
+    public ApiResponse<Void> activateUser(String uuid);     // Admin only
+    public ApiResponse<Void> deactivateUser(String uuid);   // Admin only
+    public ApiResponse<Void> softDeleteUser(String uuid);   // Admin only — sets is_deleted=true
+    public Page<UserResponse> getAllUsers(Pageable pageable, String role);
+}
+```
+
+---
+
+## 8. Controller Layer
+
+```java
+@RestController
+@RequestMapping("/api/v1/auth")
+@Validated
+public class AuthController {
+
+    @PostMapping("/register")
+    public ResponseEntity<ApiResponse<Void>> register(
+            @Valid @RequestBody RegisterRequest request, HttpServletRequest req);
+
+    @PostMapping("/login")
+    public ResponseEntity<ApiResponse<AuthResponse>> login(
+            @Valid @RequestBody LoginRequest request, HttpServletRequest req);
+
+    @GetMapping("/verify-email")
+    public ResponseEntity<ApiResponse<Void>> verifyEmail(@RequestParam String token);
+
+    @PostMapping("/forgot-password")
+    public ResponseEntity<ApiResponse<Void>> forgotPassword(
+            @Valid @RequestBody ForgotPasswordRequest request);
+
+    @PostMapping("/reset-password")
+    public ResponseEntity<ApiResponse<Void>> resetPassword(
+            @Valid @RequestBody ResetPasswordRequest request);
+
+    @PostMapping("/refresh-token")
+    public ResponseEntity<ApiResponse<AuthResponse>> refreshToken(
+            @RequestHeader("X-Refresh-Token") String refreshToken);
+}
+
+@RestController
+@RequestMapping("/api/v1/users")
+@PreAuthorize("isAuthenticated()")
+public class UserController {
+
+    @GetMapping("/me")
+    public ResponseEntity<ApiResponse<UserResponse>> getMyProfile(Authentication auth);
+
+    @PutMapping("/me")
+    public ResponseEntity<ApiResponse<UserResponse>> updateMyProfile(
+            @Valid @RequestBody UpdateProfileRequest request, Authentication auth);
+
+    @PostMapping("/me/image")
+    public ResponseEntity<ApiResponse<String>> uploadImage(
+            @RequestParam MultipartFile file, Authentication auth);
+
+    // ADMIN ONLY
+    @GetMapping
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<Page<UserResponse>> getAllUsers(
+            @PageableDefault Pageable pageable,
+            @RequestParam(required = false) String role);
+
+    @PostMapping("/staff")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<ApiResponse<UserResponse>> createStaff(
+            @Valid @RequestBody CreateStaffRequest request, Authentication auth);
+
+    @PutMapping("/{uuid}/activate")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<ApiResponse<Void>> activateUser(@PathVariable String uuid);
+
+    @PutMapping("/{uuid}/deactivate")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<ApiResponse<Void>> deactivateUser(@PathVariable String uuid);
+
+    @DeleteMapping("/{uuid}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<ApiResponse<Void>> deleteUser(@PathVariable String uuid);
+}
+```
+
+---
+
+## 9. SecurityConfig
+
+```java
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity
+@RequiredArgsConstructor
+public class SecurityConfig {
+
+    private final JwtAuthFilter jwtAuthFilter;
+    private final UserDetailsServiceImpl userDetailsService;
+
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        return http
+            .csrf(AbstractHttpConfigurer::disable)
+            .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers(
+                    "/api/v1/auth/**",
+                    "/v3/api-docs/**",
+                    "/swagger-ui/**"
+                ).permitAll()
+                .anyRequest().authenticated()
+            )
+            .authenticationProvider(authenticationProvider())
+            .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+            .exceptionHandling(e -> e
+                .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED))
+                .accessDeniedHandler((req, res, ex) -> res.sendError(403, "Access Denied"))
+            )
+            .build();
+    }
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder(12); // Cost factor 12 for medical data
+    }
+
+    @Bean
+    public AuthenticationProvider authenticationProvider() {
+        DaoAuthenticationProvider provider = new DaoAuthenticationProvider();
+        provider.setUserDetailsService(userDetailsService);
+        provider.setPasswordEncoder(passwordEncoder());
+        return provider;
+    }
+}
+```
+
+---
+
+## 10. JWT Service
+
+```java
+@Service
+@Slf4j
+public class JwtService {
+
+    @Value("${jwt.secret}")
+    private String jwtSecret;
+
+    @Value("${jwt.access-token-expiry-ms}")
+    private long accessTokenExpiry; // e.g. 3600000 = 1 hour
+
+    @Value("${jwt.refresh-token-expiry-ms}")
+    private long refreshTokenExpiry; // e.g. 604800000 = 7 days
+
+    public String generateAccessToken(User user) {
+        return Jwts.builder()
+            .setSubject(user.getUuid())
+            .claim("role", user.getRole().getName())
+            .claim("email", user.getEmail())
+            .setIssuedAt(new Date())
+            .setExpiration(new Date(System.currentTimeMillis() + accessTokenExpiry))
+            .signWith(getSigningKey(), SignatureAlgorithm.HS512) // HS512 for medical security
+            .compact();
+    }
+
+    public String extractUuid(String token) {
+        return extractClaim(token, Claims::getSubject);
+    }
+
+    public boolean isTokenValid(String token, UserDetails userDetails) {
+        final String uuid = extractUuid(token);
+        return uuid.equals(((User) userDetails).getUuid()) && !isTokenExpired(token);
+    }
+
+    private boolean isTokenExpired(String token) {
+        return extractClaim(token, Claims::getExpiration).before(new Date());
+    }
+
+    private SecretKey getSigningKey() {
+        return Keys.hmacShaKeyFor(Decoders.BASE64.decode(jwtSecret));
+    }
+
+    private <T> T extractClaim(String token, Function<Claims, T> claimsResolver) {
+        Claims claims = Jwts.parserBuilder().setSigningKey(getSigningKey())
+            .build().parseClaimsJws(token).getBody();
+        return claimsResolver.apply(claims);
+    }
+}
+```
+
+### `application.yml`
+```yaml
+jwt:
+  secret: ${JWT_SECRET}          # 64-byte Base64-encoded secret in .env
+  access-token-expiry-ms: 3600000    # 1 hour
+  refresh-token-expiry-ms: 604800000 # 7 days
+
+spring:
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASS}
+  jpa:
+    hibernate:
+      ddl-auto: validate           # NEVER use create-drop in production
+    show-sql: false                # Disable in prod; use query logger
+
+server:
+  port: 8080
+  error:
+    include-message: never         # Don't leak stack traces in responses
+```
+
+---
+
+## 11. API Endpoints Reference
+
+| Method | Endpoint | Role | Description |
+|--------|----------|------|-------------|
+| POST | `/api/v1/auth/register` | Public | Patient self-registration |
+| POST | `/api/v1/auth/login` | Public | Login → JWT response |
+| GET | `/api/v1/auth/verify-email?token=` | Public | Email verification |
+| POST | `/api/v1/auth/forgot-password` | Public | Sends reset link |
+| POST | `/api/v1/auth/reset-password` | Public | Resets password |
+| POST | `/api/v1/auth/refresh-token` | Auth | Refresh JWT |
+| GET | `/api/v1/users/me` | Auth | Get own profile |
+| PUT | `/api/v1/users/me` | Auth | Update own profile |
+| POST | `/api/v1/users/me/image` | Auth | Upload profile image |
+| GET | `/api/v1/users` | ADMIN | List all users (paginated) |
+| POST | `/api/v1/users/staff` | ADMIN | Create staff account |
+| PUT | `/api/v1/users/{uuid}/activate` | ADMIN | Activate account |
+| PUT | `/api/v1/users/{uuid}/deactivate` | ADMIN | Deactivate account |
+| DELETE | `/api/v1/users/{uuid}` | ADMIN | Soft delete user |
+
+---
+
+## 12. Global Exception Handler
+
+```java
+@RestControllerAdvice
+@Slf4j
+public class GlobalExceptionHandler {
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<ApiResponse<Void>> handleNotFound(ResourceNotFoundException ex) {
+        return ResponseEntity.status(404)
+            .body(ApiResponse.error(ex.getMessage()));
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiResponse<Map<String, String>>> handleValidation(
+            MethodArgumentNotValidException ex) {
+        Map<String, String> errors = new LinkedHashMap<>();
+        ex.getBindingResult().getFieldErrors()
+            .forEach(e -> errors.put(e.getField(), e.getDefaultMessage()));
+        return ResponseEntity.badRequest()
+            .body(ApiResponse.validationError(errors));
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ApiResponse<Void>> handleGeneral(Exception ex) {
+        log.error("Unhandled exception: {}", ex.getMessage(), ex);
+        return ResponseEntity.internalServerError()
+            .body(ApiResponse.error("An internal error occurred"));
+    }
+}
+```
+
+---
+
+## 13. Security Best Practices (Medical Data)
+
+| Area | Practice |
+|------|---------|
+| **Passwords** | BCrypt cost 12, enforce complexity via regex |
+| **JWT** | HS512 algorithm, short-lived access (1hr), refresh in HttpOnly cookie |
+| **Tokens** | Verification & reset tokens: UUID v4, expire in 15 minutes |
+| **HTTPS** | Enforce TLS 1.2+ in production; redirect HTTP → HTTPS |
+| **CORS** | Restrict to known frontend origins only |
+| **SQL Injection** | Use JPA/Hibernate parameterized queries only |
+| **Password Reset** | Always respond with 200 even if email not found (prevent enumeration) |
+| **Logging** | Log `ip_address` and `user_agent` in audit_logs, never passwords |
+| **Secrets** | Use environment variables (`.env`), never commit secrets |
+| **Rate Limiting** | Add Bucket4j or API gateway rate limiter on `/auth/**` endpoints |
+| **Soft Delete** | Use `@SQLDelete` + `@Where` annotations, never `DELETE FROM` |
+| **UUIDs** | Use `uuid` field in all API responses, never expose internal DB `id` |

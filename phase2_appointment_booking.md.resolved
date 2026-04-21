@@ -1,0 +1,587 @@
+# Phase 2 – Doctor Appointment Booking Management
+
+> Enterprise Architecture for **Smart Clinic Center Management System**  
+> Tech: Spring Boot (Java) · MySQL · React · Optimistic/Pessimistic Locking
+
+---
+
+## 1. Database Schema
+
+```sql
+-- DOCTOR_WORKING_SCHEDULES (weekly recurring schedule)
+CREATE TABLE doctor_schedules (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    doctor_id       BIGINT NOT NULL,                          -- FK to users (role=DOCTOR)
+    day_of_week     ENUM('MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY','SUNDAY'),
+    shift           ENUM('MORNING','EVENING'),
+    start_time      TIME NOT NULL,                            -- e.g. 09:00
+    end_time        TIME NOT NULL,                            -- e.g. 13:00
+    max_patients    INT NOT NULL DEFAULT 20,
+    is_active       BOOLEAN DEFAULT TRUE,
+    FOREIGN KEY (doctor_id) REFERENCES users(id),
+    UNIQUE KEY uq_doctor_day_shift (doctor_id, day_of_week, shift)
+) ENGINE=InnoDB;
+
+-- BLOCKED_DATES (vacation, conference, emergency leave)
+CREATE TABLE doctor_blocked_dates (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    doctor_id       BIGINT NOT NULL,
+    blocked_date    DATE NOT NULL,
+    reason          VARCHAR(255),
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (doctor_id) REFERENCES users(id),
+    UNIQUE KEY uq_doctor_blocked (doctor_id, blocked_date)
+) ENGINE=InnoDB;
+
+-- TIME_SLOTS (pre-generated 30-min slots per working day)
+CREATE TABLE time_slots (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    doctor_id       BIGINT NOT NULL,
+    slot_date       DATE NOT NULL,
+    start_time      TIME NOT NULL,
+    end_time        TIME NOT NULL,
+    is_available    BOOLEAN DEFAULT TRUE,
+    version         BIGINT DEFAULT 0,                        -- Optimistic lock
+    FOREIGN KEY (doctor_id) REFERENCES users(id),
+    UNIQUE KEY uq_doctor_slot (doctor_id, slot_date, start_time)
+) ENGINE=InnoDB;
+
+-- APPOINTMENTS
+CREATE TABLE appointments (
+    id                  BIGINT AUTO_INCREMENT PRIMARY KEY,
+    uuid                VARCHAR(36) NOT NULL UNIQUE,
+    patient_id          BIGINT NOT NULL,
+    doctor_id           BIGINT NOT NULL,
+    time_slot_id        BIGINT NOT NULL UNIQUE,              -- 1:1 prevents double-booking at DB level
+    appointment_date    DATE NOT NULL,
+    start_time          TIME NOT NULL,
+    end_time            TIME NOT NULL,
+    status              ENUM('PENDING','CONFIRMED','CANCELLED','COMPLETED','NO_SHOW')
+                        NOT NULL DEFAULT 'PENDING',
+    booked_by           BIGINT NOT NULL,                     -- FK to users (patient/receptionist/admin)
+    booked_by_role      VARCHAR(50),                         -- Role at time of booking
+    chief_complaint     TEXT,
+    doctor_notes        TEXT,
+    cancellation_reason TEXT,
+    waiting_time_est    INT,                                  -- Estimated wait in minutes (AI-ready)
+    visited_at          TIMESTAMP,
+    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (patient_id) REFERENCES users(id),
+    FOREIGN KEY (doctor_id) REFERENCES users(id),
+    FOREIGN KEY (time_slot_id) REFERENCES time_slots(id),
+    FOREIGN KEY (booked_by) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+-- APPOINTMENT_HISTORY (full state audit trail for AI prediction model)
+CREATE TABLE appointment_history (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    appointment_id  BIGINT NOT NULL,
+    changed_by      BIGINT,
+    old_status      VARCHAR(50),
+    new_status      VARCHAR(50),
+    old_slot_id     BIGINT,
+    new_slot_id     BIGINT,
+    change_reason   TEXT,
+    changed_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (appointment_id) REFERENCES appointments(id)
+) ENGINE=InnoDB;
+```
+
+---
+
+## 2. ER Diagram Explanation
+
+```
+┌──────────┐  N:1   ┌──────────┐  1:N  ┌───────────────┐
+│   users  │◀──────▶│ appoint. │──────▶│ appt_history  │
+│ (patient)│        └────┬─────┘       └───────────────┘
+└──────────┘             │ N:1
+                         ▼
+                   ┌───────────┐  1:1  ┌────────────┐
+┌──────────┐  1:N  │time_slots │◀─────▶│            │
+│  users   │──────▶│           │       │ (appt FK)  │
+│ (doctor) │       └───────────┘       └────────────┘
+└────┬─────┘
+     │ 1:N            1:N
+     ├──────────▶ doctor_schedules
+     └──────────▶ doctor_blocked_dates
+```
+
+**Key Design Decisions:**
+- `UNIQUE KEY` on `time_slot_id` in `appointments` is the **database-level double-booking guard** — no application logic can bypass it.
+- `version` column in `time_slots` enables **Optimistic Locking** at JPA level.
+- `appointment_history` is append-only and stores every status/slot change, making it **AI-ready** for prediction models (e.g., predicting no-shows, wait times).
+- `waiting_time_est` is updated by a scheduled job using historical data.
+
+---
+
+## 3. Concurrency & Transaction Strategy
+
+### The Double-Booking Problem and Solution
+
+Two patients can simultaneously select the same empty slot. This must be handled at **multiple layers**:
+
+#### Layer 1: Database — UNIQUE constraint as final guard
+```sql
+-- The `UNIQUE KEY uq_doctor_slot` and `UNIQUE KEY` on time_slot_id in appointments
+-- guarantees no two records can book the same slot, even under race conditions.
+```
+
+#### Layer 2: JPA — Optimistic Locking on time_slots
+```java
+@Entity
+@Table(name = "time_slots")
+public class TimeSlot {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    // ... other fields
+
+    @Version              // JPA Optimistic Lock — auto-incremented on every UPDATE
+    private Long version; // Throws OptimisticLockException if concurrent write detected
+
+    private boolean isAvailable;
+}
+```
+
+#### Layer 3: Service — Transactional booking with lock
+```java
+@Service @Transactional
+public class AppointmentService {
+
+    @Retryable(
+        value = OptimisticLockingFailureException.class,
+        maxAttempts = 3,
+        backoff = @Backoff(delay = 200)
+    )
+    public ApiResponse<AppointmentResponse> bookAppointment(BookingRequest request, String patientUuid) {
+
+        // Step 1: Lock the slot with SELECT ... FOR UPDATE (Pessimistic read)
+        TimeSlot slot = timeSlotRepository.findByIdWithLock(request.getSlotId())
+            .orElseThrow(() -> new ResourceNotFoundException("Slot not found"));
+
+        // Step 2: Check availability
+        if (!slot.isAvailable()) {
+            throw new SlotUnavailableException("This time slot is no longer available");
+        }
+
+        // Step 3: Mark slot as booked immediately
+        slot.setAvailable(false);
+        timeSlotRepository.save(slot); // Optimistic lock version increments here
+
+        // Step 4: Create appointment record
+        Appointment appointment = buildAppointment(request, slot, patientUuid);
+        appointmentRepository.save(appointment);
+
+        // Step 5: Record history
+        auditService.recordAppointmentHistory(appointment, null, AppointmentStatus.PENDING, "New booking");
+
+        return ApiResponse.success(appointmentMapper.toResponse(appointment));
+    }
+}
+```
+
+#### The Pessimistic Lock Repository Query
+```java
+@Repository
+public interface TimeSlotRepository extends JpaRepository<TimeSlot, Long> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT ts FROM TimeSlot ts WHERE ts.id = :id")
+    Optional<TimeSlot> findByIdWithLock(@Param("id") Long id);
+
+    @Query("SELECT ts FROM TimeSlot ts WHERE ts.doctor.id = :doctorId AND ts.slotDate = :date AND ts.isAvailable = true")
+    List<TimeSlot> findAvailableSlots(@Param("doctorId") Long doctorId, @Param("date") LocalDate date);
+}
+```
+
+---
+
+## 4. Backend Architecture
+
+### Folder Structure (Appointment Module)
+```
+src/main/java/com/medcenter/
+├── controller/
+│   ├── AppointmentController.java
+│   ├── TimeSlotController.java
+│   └── DoctorScheduleController.java
+├── dto/
+│   ├── request/
+│   │   ├── BookingRequest.java
+│   │   ├── RescheduleRequest.java
+│   │   └── ScheduleRequest.java
+│   └── response/
+│       ├── AppointmentResponse.java
+│       ├── TimeSlotResponse.java
+│       └── DoctorAvailabilityResponse.java
+├── entity/
+│   ├── Appointment.java
+│   ├── TimeSlot.java
+│   ├── DoctorSchedule.java
+│   ├── DoctorBlockedDate.java
+│   └── AppointmentHistory.java
+├── repository/
+│   ├── AppointmentRepository.java
+│   ├── TimeSlotRepository.java
+│   └── DoctorScheduleRepository.java
+├── scheduler/
+│   └── SlotGenerationScheduler.java  -- @Scheduled job
+└── service/
+    ├── AppointmentService.java
+    ├── TimeSlotService.java
+    └── DoctorScheduleService.java
+```
+
+---
+
+## 5. Appointment Entity
+
+```java
+@Entity
+@Table(name = "appointments")
+@Data @NoArgsConstructor
+public class Appointment {
+
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(unique = true, nullable = false, updatable = false)
+    private String uuid = UUID.randomUUID().toString();
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "patient_id", nullable = false)
+    private User patient;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "doctor_id", nullable = false)
+    private User doctor;
+
+    @OneToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "time_slot_id", nullable = false, unique = true)
+    private TimeSlot timeSlot;
+
+    @Column(name = "appointment_date", nullable = false)
+    private LocalDate appointmentDate;
+
+    @Column(name = "start_time", nullable = false)
+    private LocalTime startTime;
+
+    @Column(name = "end_time", nullable = false)
+    private LocalTime endTime;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    private AppointmentStatus status = AppointmentStatus.PENDING;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "booked_by")
+    private User bookedBy;
+
+    @Column(name = "booked_by_role")
+    private String bookedByRole;
+
+    @Column(name = "chief_complaint")
+    private String chiefComplaint;
+
+    @Column(name = "doctor_notes")
+    private String doctorNotes;
+
+    @Column(name = "cancellation_reason")
+    private String cancellationReason;
+
+    @Column(name = "waiting_time_est")
+    private Integer waitingTimeEst;
+
+    @Column(name = "visited_at")
+    private LocalDateTime visitedAt;
+
+    @CreationTimestamp
+    private LocalDateTime createdAt;
+
+    @UpdateTimestamp
+    private LocalDateTime updatedAt;
+
+    @OneToMany(mappedBy = "appointment", cascade = CascadeType.ALL)
+    private List<AppointmentHistory> history = new ArrayList<>();
+}
+
+public enum AppointmentStatus {
+    PENDING, CONFIRMED, CANCELLED, COMPLETED, NO_SHOW
+}
+```
+
+---
+
+## 6. Slot Generation Scheduler
+
+```java
+@Component @Slf4j @RequiredArgsConstructor
+public class SlotGenerationScheduler {
+
+    private final DoctorScheduleRepository scheduleRepo;
+    private final TimeSlotRepository slotRepo;
+    private final DoctorBlockedDateRepository blockedRepo;
+
+    // Run daily at 1 AM to pre-generate slots for the next 30 days
+    @Scheduled(cron = "0 0 1 * * *")
+    public void generateSlotsForNext30Days() {
+        LocalDate today = LocalDate.now();
+
+        scheduleRepo.findAllActive().forEach(schedule -> {
+            for (int i = 1; i <= 30; i++) {
+                LocalDate targetDate = today.plusDays(i);
+
+                // Skip if day of week doesn't match schedule
+                if (targetDate.getDayOfWeek() != schedule.getDayOfWeek()) continue;
+
+                // Skip if doctor blocked this date
+                boolean isBlocked = blockedRepo.existsByDoctorIdAndBlockedDate(
+                    schedule.getDoctor().getId(), targetDate);
+                if (isBlocked) continue;
+
+                // Generate 30-minute slots between start and end time
+                LocalTime cursor = schedule.getStartTime();
+                while (cursor.plusMinutes(30).compareTo(schedule.getEndTime()) <= 0) {
+                    TimeSlot slot = new TimeSlot();
+                    slot.setDoctor(schedule.getDoctor());
+                    slot.setSlotDate(targetDate);
+                    slot.setStartTime(cursor);
+                    slot.setEndTime(cursor.plusMinutes(30));
+                    slot.setAvailable(true);
+
+                    // Ignore duplicate (already generated)
+                    slotRepo.findByDoctorAndSlotDateAndStartTime(
+                        schedule.getDoctor(), targetDate, cursor)
+                        .ifPresentOrElse(
+                            existing -> {},
+                            () -> slotRepo.save(slot)
+                        );
+
+                    cursor = cursor.plusMinutes(30);
+                }
+            }
+        });
+        log.info("Slot generation complete for next 30 days");
+    }
+}
+```
+
+---
+
+## 7. API Endpoints Reference
+
+| Method | Endpoint | Role | Description |
+|--------|----------|------|-------------|
+| GET | `/api/v1/slots/available?doctorId=&date=` | Auth | Get available slots for a doctor |
+| POST | `/api/v1/appointments` | PATIENT, RECEPTIONIST, ADMIN | Book appointment |
+| GET | `/api/v1/appointments/my` | PATIENT | Own appointment history |
+| GET | `/api/v1/appointments/doctor/today` | DOCTOR | Doctor's today schedule |
+| GET | `/api/v1/appointments` | ADMIN, RECEPTIONIST | All appointments (paginated) |
+| GET | `/api/v1/appointments/{uuid}` | Auth | Get single appointment |
+| PUT | `/api/v1/appointments/{uuid}/confirm` | ADMIN, RECEPTIONIST | Confirm appointment |
+| PUT | `/api/v1/appointments/{uuid}/cancel` | Auth (owner/admin) | Cancel with reason |
+| PUT | `/api/v1/appointments/{uuid}/reschedule` | Auth (owner/admin) | Move to different slot |
+| PUT | `/api/v1/appointments/{uuid}/complete` | DOCTOR | Mark as completed |
+| PUT | `/api/v1/appointments/{uuid}/no-show` | DOCTOR, RECEPTIONIST | Mark as no-show |
+| GET | `/api/v1/doctors/{uuid}/availability?date=` | Auth | Doctor full day availability |
+| POST | `/api/v1/schedules` | ADMIN | Create doctor schedule |
+| GET | `/api/v1/schedules/doctor/{uuid}` | Auth | View doctor's schedule |
+| PUT | `/api/v1/schedules/{id}` | ADMIN | Update schedule |
+| POST | `/api/v1/schedules/block-date` | ADMIN, DOCTOR | Block a date |
+| DELETE | `/api/v1/schedules/block-date` | ADMIN, DOCTOR | Unblock a date |
+
+---
+
+## 8. Frontend Component Structure (React)
+
+```
+src/features/appointment/
+├── components/
+│   ├── DoctorSelector.jsx          -- Searchable dropdown with specialization filter
+│   ├── DatePicker.jsx              -- MUI/custom calendar, disables past dates and blocked dates
+│   ├── TimeSlotGrid.jsx            -- 30-min slot grid, real-time availability colors
+│   ├── ConfirmationModal.jsx       -- Summary + confirm/cancel
+│   ├── AppointmentCard.jsx         -- Displays single appointment with status badge
+│   ├── AppointmentStatusBadge.jsx  -- Color-coded: PENDING=amber, CONFIRMED=blue, etc.
+│   └── RescheduleModal.jsx         -- New slot selector for rescheduling
+├── pages/
+│   ├── BookAppointmentPage.jsx     -- Full booking flow (wizard: Doctor → Date → Slot → Confirm)
+│   ├── AppointmentHistoryPage.jsx  -- Patient's past appointments with filters
+│   └── DoctorSchedulePage.jsx      -- Doctor's day/week calendar view
+├── hooks/
+│   ├── useAvailableSlots.js        -- Fetches slots; re-fetches on doctor/date change
+│   ├── useBookAppointment.js       -- Booking mutation with optimistic UI update
+│   └── useDoctorAvailability.js    -- Fetches a doctor's blocked/open dates for calendar
+└── services/
+    └── appointmentService.js       -- All appointment API calls
+```
+
+---
+
+## 9. Key React Components
+
+### `TimeSlotGrid.jsx`
+```jsx
+export const TimeSlotGrid = ({ doctorId, date, onSlotSelect }) => {
+  const { slots, isLoading } = useAvailableSlots(doctorId, date);
+  const [selected, setSelected] = useState(null);
+
+  const handleSelect = (slot) => {
+    if (!slot.isAvailable) return;
+    setSelected(slot.id);
+    onSlotSelect(slot);
+  };
+
+  if (isLoading) return <SlotGridSkeleton />;
+  if (!slots.length) return (
+    <div className="text-center py-10 text-gray-500">
+      No slots available for this date.
+    </div>
+  );
+
+  return (
+    <div className="grid grid-cols-3 sm:grid-cols-5 gap-3 mt-6">
+      {slots.map((slot) => (
+        <button
+          key={slot.id}
+          disabled={!slot.isAvailable}
+          aria-label={`Time slot ${slot.startTime} - ${slot.endTime}, ${slot.isAvailable ? 'available' : 'booked'}`}
+          onClick={() => handleSelect(slot)}
+          className={`
+            px-2 py-3 rounded-lg text-sm font-medium transition-all duration-200
+            ${!slot.isAvailable
+              ? 'bg-gray-100 text-gray-400 cursor-not-allowed line-through'
+              : selected === slot.id
+                ? 'bg-blue-600 text-white ring-2 ring-blue-400 shadow-md scale-105'
+                : 'bg-blue-50 text-blue-700 hover:bg-blue-100 hover:scale-105 cursor-pointer'
+            }
+          `}
+        >
+          {slot.startTime}
+        </button>
+      ))}
+    </div>
+  );
+};
+```
+
+### `AppointmentStatusBadge.jsx`
+```jsx
+const STATUS_CONFIG = {
+  PENDING:   { label: 'Pending',   class: 'bg-amber-100 text-amber-800 border-amber-200' },
+  CONFIRMED: { label: 'Confirmed', class: 'bg-blue-100 text-blue-800 border-blue-200' },
+  COMPLETED: { label: 'Completed', class: 'bg-green-100 text-green-800 border-green-200' },
+  CANCELLED: { label: 'Cancelled', class: 'bg-red-100 text-red-800 border-red-200' },
+  NO_SHOW:   { label: 'No Show',   class: 'bg-gray-100 text-gray-700 border-gray-200' },
+};
+
+export const AppointmentStatusBadge = ({ status }) => {
+  const config = STATUS_CONFIG[status] || STATUS_CONFIG.PENDING;
+  return (
+    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${config.class}`}>
+      <span className="w-1.5 h-1.5 rounded-full bg-current" />
+      {config.label}
+    </span>
+  );
+};
+```
+
+### `useAvailableSlots.js` (Custom Hook)
+```javascript
+export const useAvailableSlots = (doctorId, date) => {
+  const [slots, setSlots] = useState([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (!doctorId || !date) return;
+
+    const controller = new AbortController();
+
+    const fetchSlots = async () => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const res = await appointmentService.getAvailableSlots(doctorId, date, {
+          signal: controller.signal,
+        });
+        setSlots(res.data);
+      } catch (err) {
+        if (!axios.isCancel(err)) setError(err.message);
+      } finally {
+        setIsLoading(false);
+      }
+    };
+
+    fetchSlots();
+    return () => controller.abort(); // Cancel previous request on re-render
+  }, [doctorId, date]);
+
+  return { slots, isLoading, error };
+};
+```
+
+---
+
+## 10. Waiting Time Auto-Calculation Logic
+
+```java
+@Service
+public class WaitingTimeService {
+
+    /**
+     * Calculates estimated wait time for a new appointment.
+     * Logic: Find all CONFIRMED/PENDING appointments before this slot today,
+     * multiply by average consultation time (stored per doctor).
+     */
+    public int calculateEstimatedWait(Long doctorId, LocalDate date, LocalTime slotStartTime) {
+        List<Appointment> precedingAppointments = appointmentRepository
+            .findByDoctorIdAndDateAndStartTimeBefore(doctorId, date, slotStartTime,
+                Arrays.asList(AppointmentStatus.CONFIRMED, AppointmentStatus.PENDING));
+
+        // Average consultation duration from historical data
+        OptionalDouble avgDuration = precedingAppointments.stream()
+            .filter(a -> a.getVisitedAt() != null && a.getStartTime() != null)
+            .mapToLong(a -> Duration.between(
+                a.getStartTime().atDate(a.getAppointmentDate()),
+                a.getVisitedAt()).toMinutes())
+            .average();
+
+        int estimatedMinutesPerPatient = (int) avgDuration.orElse(15); // default 15 min
+        return precedingAppointments.size() * estimatedMinutesPerPatient;
+    }
+}
+```
+
+---
+
+## 11. AI-Ready Schema Notes
+
+The `appointment_history` table stores every state transition with timestamps, enabling future ML models to:
+
+| Feature | Description |
+|---------|-------------|
+| **No-show prediction** | Doctor ID + patient 's no-show history + day of week + time slot → no-show probability |
+| **Wait time prediction** | Historical `visited_at` vs `start_time` delta per doctor per shift |
+| **Demand forecasting** | Slot booking patterns per specialty, per day/month → optimal scheduling |
+| **Cancellation patterns** | Time-between-booking-and-cancellation analysis for overbooking strategy |
+
+To enable AI integration, expose a read replica endpoint (`/api/v1/analytics/appointments`) returning aggregated, anonymized data to the ML service.
+
+---
+
+## 12. Non-Functional Implementation Checklist
+
+| Requirement | Implementation |
+|-------------|----------------|
+| **Double-booking prevention** | DB UNIQUE constraint + Pessimistic lock + Optimistic version |
+| **High performance** | Index on `(doctor_id, slot_date, is_available)`, paginated queries |
+| **Scalability** | Slot generation via scheduler (not on-demand), stateless service |
+| **Logging** | SLF4J + MDC context with `requestId`, `userUuid` on every request |
+| **Validation** | `@Valid` on all DTOs, backend uniqueness checks before DB write |
+| **Swagger** | `@Tag`, `@Operation`, `@ApiResponse` on all controllers |
+| **CORS** | Configured per environment via `CorsConfigurationSource` bean |
+| **Transactions** | `@Transactional(isolation = REPEATABLE_READ)` on booking service |

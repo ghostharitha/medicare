@@ -1,0 +1,111 @@
+.wrapper {
+    display: flex;
+    min-height: 100vh;
+    background-color: #f8fafc;
+}
+
+/* ─── Brand Panel ─────────────────────────────── */
+.brand {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(135deg, #e0f2fe 0%, #ffffff 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 48px;
+}
+
+.brandImage {
+    position: absolute;
+    width: 60%;
+    opacity: 0.1;
+    z-index: 0;
+}
+
+.brandContent {
+    position: relative;
+    z-index: 1;
+    color: white;
+    width: 100%;
+}
+
+.logo {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    background: rgba(255, 255, 255, 0.85);
+    padding: 16px 24px;
+    border-radius: 100px;
+    backdrop-filter: blur(8px);
+    width: max-content;
+    box-shadow: var(--shadow-sm);
+}
+
+.logoIcon {
+    font-size: 32px;
+    filter: drop-shadow(0 0 12px rgba(250, 204, 21, 0.4));
+}
+
+.logoText {
+    font-size: 26px;
+    font-weight: 800;
+    letter-spacing: -1px;
+    color: var(--color-text);
+}
+
+.logoText span {
+    color: var(--color-primary);
+}
+
+/* ─── Form Panel ──────────────────────────────── */
+.formPanel {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 48px 24px;
+    position: relative;
+}
+
+.formBox {
+    width: 100%;
+    max-width: 460px;
+    background: #ffffff;
+    border: none;
+    box-shadow: var(--shadow-lg);
+    padding: 48px;
+    border-radius: var(--radius-lg);
+}
+
+/* ─── Responsive ──────────────────────────────── */
+@media (max-width: 768px) {
+    .wrapper {
+        flex-direction: column;
+    }
+
+    .brand {
+        flex: none;
+        height: 200px;
+        padding: 24px;
+        box-shadow: none;
+        border-right: none;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+        justify-content: center;
+        align-items: center;
+        display: flex;
+    }
+
+    .logo {
+        background: transparent;
+        backdrop-filter: none;
+    }
+
+    .formPanel {
+        padding: 32px 20px;
+    }
+
+    .formBox {
+        padding: 32px;
+    }
+}
